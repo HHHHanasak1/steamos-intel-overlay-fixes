@@ -1,0 +1,1065 @@
+From 08d982d08317cfc4d30aef8878117350021167b7 Mon Sep 17 00:00:00 2001
+From: PPPPatrick0 <183289659+PPPPatrick0@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:26:56 +0900
+Subject: [PATCH 4/4] DRM: composite and scan out only the part of the HDR
+ overlay plane that shows something
+
+With the performance overlay shown over an HDR game on hardware without plane color management, the
+overlay plane of the previous commit was composited over the whole screen whenever a layer above the
+game changed, and scanned out as a whole. The performance overlay redraws with every game image, so
+the composite ran up to once per game image (plane changes measured: 113-144/s in Cyberpunk 2077,
+129/s in Resident Evil Requiem, 116/s in CONTROL, 52/s in Death Stranding 2), each time over
+1920x1200 pixels for a bar of 33 rows. Death Stranding 2 at 3x frame generation showed 75.90
+images/s with the overlay shown and 76.99 with it hidden.
+
+The composite now writes only the 8x8 tiles that the layers above the base layer cover, dispatched
+from their offset so that every pixel is composited exactly as before, and the plane's source and
+position rectangles show only those tiles. A layer smaller than the screen (cursor, popup, override
+window) is placed by its geometry. The performance overlay draws into a transparent window the size
+of the screen, so where it shows something is read back from its composites: the composite also
+fills a host-visible map with one texel per tile, set when any pixel of the tile has an alpha above
+0, and the next composite covers those tiles with a margin of 32 pixels. When what an image shows
+reaches an inner edge of the tiles written, the image is not shown and the whole screen is
+composited again. The whole screen is also composited while nothing of the overlay is known (its
+first frame, a new size or position, nothing seen), at least once a second while it is shown, and
+while another layer covers most of the screen (the Steam overlay and its menus); the plane then
+shows the region around what that composite shows. A region larger than half of the screen becomes
+the whole screen.
+
+When the planes refuse a part of the image, that frame is composited as a whole and the plane shows
+whole images for 120 frames; after three refusals with no part taken in between, for the rest of the
+session. Setting drm_hdr_overlay_plane_region (default 1) to 0 turns the region off.
+
+drm_hdr_overlay_plane_max_hz (default 0, no limit) limits how often a change of the layers above the
+game is composited in frames that bring a new game image. A frame that brings only such a change
+still composites it and waits for it, and a change put off asks for a repaint, as an overlay commit
+does.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+---
+ src/Backends/DRMBackend.cpp        | 414 ++++++++++++++++++++++++++---
+ src/rendervulkan.cpp               | 107 +++++++-
+ src/rendervulkan.hpp               |  62 ++++-
+ src/shaders/cs_composite_blit.comp |  57 +++-
+ src/shaders/descriptor_set.h       |   2 +-
+ src/steamcompmgr.cpp               |  12 +
+ src/steamcompmgr.hpp               |   2 +
+ 7 files changed, 605 insertions(+), 51 deletions(-)
+
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index c5855ae5..f5892250 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -69,6 +69,8 @@ gamescope::ConVar<bool> cv_drm_cursor_plane( "drm_cursor_plane", false, "Scan ou
+ gamescope::ConVar<bool> cv_drm_hdr_drop_overlay_placeholder( "drm_hdr_drop_overlay_placeholder", true, "With HDR output and no plane color management, leave the blank Steam overlay placeholder out of the frame, so that a lone HDR10 layer can be scanned out." );
+ gamescope::ConVar<bool> cv_drm_hdr_overlay_plane( "drm_hdr_overlay_plane", true, "With HDR output and no plane color management, scan out an HDR10 base layer while other layers are shown, with those layers composited into one image on a second plane, instead of compositing every frame." );
+ gamescope::ConVar<bool> cv_drm_hdr_overlay_plane_alpha_match( "drm_hdr_overlay_plane_alpha_match", true, "For drm_hdr_overlay_plane: give the image the alpha with which the display's blend of encoded values matches the composite's linear-light blend over mid-grey content, so that translucent overlays keep their look." );
++gamescope::ConVar<bool> cv_drm_hdr_overlay_plane_region( "drm_hdr_overlay_plane_region", true, "For drm_hdr_overlay_plane: composite and scan out only the part of the screen that the layers above the base layer cover (from their geometry, and for the performance overlay's screen-sized window from where its composites showed something), instead of the whole screen." );
++gamescope::ConVar<int> cv_drm_hdr_overlay_plane_max_hz( "drm_hdr_overlay_plane_max_hz", 0, "For drm_hdr_overlay_plane: in frames with a new base layer image, composite a change of the layers above it at most this many times per second; a frame that only changes those layers still composites at once. 0: no limit." );
+ 
+ gamescope::ConVar<bool> cv_drm_debug_disable_shaper_and_3dlut( "drm_debug_disable_shaper_and_3dlut", false, "Shaper + 3DLUT chicken bit. (Force disable/DEFAULT, no logic change)" );
+ gamescope::ConVar<bool> cv_drm_debug_disable_degamma_tf( "drm_debug_disable_degamma_tf", false, "Degamma chicken bit. (Forces DEGAMMA_TF to DEFAULT, does not affect other logic)" );
+@@ -2300,6 +2302,7 @@ struct LiftoffStateCacheEntry
+ 	{
+ 		bool ycbcr;
+ 		uint32_t zpos;
++		uint32_t srcX, srcY;
+ 		uint32_t srcW, srcH;
+ 		uint32_t crtcX, crtcY, crtcW, crtcH;
+ 		uint16_t opacity;
+@@ -2328,6 +2331,8 @@ struct LiftoffStateCacheEntryKasher
+ 		{
+ 			hash_combine(hash, k.layerState[i].ycbcr);
+ 			hash_combine(hash, k.layerState[i].zpos);
++			hash_combine(hash, k.layerState[i].srcX);
++			hash_combine(hash, k.layerState[i].srcY);
+ 			hash_combine(hash, k.layerState[i].srcW);
+ 			hash_combine(hash, k.layerState[i].srcH);
+ 			hash_combine(hash, k.layerState[i].crtcX);
+@@ -2659,11 +2664,25 @@ LiftoffStateCacheEntry FrameInfoToLiftoffStateCacheEntry( struct drm_t *drm, con
+ 		drm->pCRTC->GetColorPipeline()->pLut3D->GetProperties().BYPASS->GetPendingValue() == 0;
+ 	for ( int i = 0; i < entry.nLayerCount; i++ )
+ 	{
+-		const uint16_t srcWidth  = frameInfo->layers.get( i ).tex->width();
+-		const uint16_t srcHeight = frameInfo->layers.get( i ).tex->height();
++		uint32_t srcX = 0;
++		uint32_t srcY = 0;
++		uint16_t srcWidth  = frameInfo->layers.get( i ).tex->width();
++		uint16_t srcHeight = frameInfo->layers.get( i ).tex->height();
+ 
+ 		int32_t crtcX = -frameInfo->layers.get( i ).offset.x;
+ 		int32_t crtcY = -frameInfo->layers.get( i ).offset.y;
++
++		// Only a part of the texture, shown where it lies in the texture (the HDR overlay plane's region).
++		if ( frameInfo->layers.get( i ).scanoutWidth && frameInfo->layers.get( i ).scanoutHeight )
++		{
++			srcX = frameInfo->layers.get( i ).scanoutX;
++			srcY = frameInfo->layers.get( i ).scanoutY;
++			srcWidth = frameInfo->layers.get( i ).scanoutWidth;
++			srcHeight = frameInfo->layers.get( i ).scanoutHeight;
++			crtcX += int32_t( srcX / frameInfo->layers.get( i ).scale.x );
++			crtcY += int32_t( srcY / frameInfo->layers.get( i ).scale.y );
++		}
++
+ 		// Reciprocal-scale error can leave the plane one pixel short.
+ 		uint64_t crtcW = std::lround( srcWidth / double( frameInfo->layers.get( i ).scale.x ) );
+ 		uint64_t crtcH = std::lround( srcHeight / double( frameInfo->layers.get( i ).scale.y ) );
+@@ -2681,6 +2700,8 @@ LiftoffStateCacheEntry FrameInfoToLiftoffStateCacheEntry( struct drm_t *drm, con
+ 		}
+ 
+ 		entry.layerState[i].zpos  = frameInfo->layers.get( i ).zpos;
++		entry.layerState[i].srcX  = srcX << 16;
++		entry.layerState[i].srcY  = srcY << 16;
+ 		entry.layerState[i].srcW  = srcWidth  << 16;
+ 		entry.layerState[i].srcH  = srcHeight << 16;
+ 		entry.layerState[i].crtcX = crtcX;
+@@ -3817,8 +3838,8 @@ drm_prepare_liftoff( struct drm_t *drm, const struct FrameInfo_t *frameInfo, boo
+ 				liftoff_layer_unset_property( drm->lo_layers[ i ], "pixel blend mode" );
+ 			}
+ 
+-			liftoff_layer_set_property( drm->lo_layers[ i ], "SRC_X", 0);
+-			liftoff_layer_set_property( drm->lo_layers[ i ], "SRC_Y", 0);
++			liftoff_layer_set_property( drm->lo_layers[ i ], "SRC_X", entry.layerState[i].srcX );
++			liftoff_layer_set_property( drm->lo_layers[ i ], "SRC_Y", entry.layerState[i].srcY );
+ 			liftoff_layer_set_property( drm->lo_layers[ i ], "SRC_W", entry.layerState[i].srcW );
+ 			liftoff_layer_set_property( drm->lo_layers[ i ], "SRC_H", entry.layerState[i].srcH );
+ 
+@@ -5702,7 +5723,14 @@ namespace gamescope
+ 		struct OverlayPlaneImage_t
+ 		{
+ 			gamescope::OwningRc<CVulkanTexture> pTexture;
++			gamescope::OwningRc<CVulkanTexture> pTileMap; // per tile, whether the composite showed something there
+ 			uint64_t ulSequence = 0; // the composite that last wrote it, 0 if none did
++			OverlayPlaneTiles_t composited; // the tiles that composite wrote
++			OverlayPlaneTiles_t scanout; // the tiles the plane shows of it (final once resolved)
++			uint64_t ulContentGeneration = 0; // m_ulOverlayPlaneContentGeneration at that composite
++			bool bMapped = false; // that composite wrote the tile map
++			bool bResolved = false; // that composite is done and its tile map was read
++			bool bClipped = false; // what it shows may reach past the tiles it wrote: never shown
+ 		};
+ 		std::array<OverlayPlaneImage_t, 3> m_OverlayPlaneImages;
+ 		int m_nOverlayPlaneShown = -1; // the image on screen, -1 while the plane is not used
+@@ -5712,6 +5740,26 @@ namespace gamescope
+ 		uint32_t m_uOverlayPlaneBackoff = 0; // frames composited as a whole before the plane is tried again
+ 		bool m_bOverlayPlaneBroken = false; // no images could be made
+ 
++		// drm_hdr_overlay_plane_region. The measured layer is the external overlay (the performance overlay), which
++		// draws into a transparent window the size of the screen: where it shows something is read back from the
++		// tile maps of its composites. Every other layer is placed by its geometry.
++		static constexpr int32_t k_nOverlayPlaneContentMargin = 4; // tiles around what the measured layer showed
++		static constexpr int32_t k_nOverlayPlaneGeometryMargin = 1; // tiles around another layer's texture
++		static constexpr uint64_t k_ulOverlayPlaneRemeasureNs = 1'000'000'000ull; // longest time between whole-screen composites
++		static constexpr uint32_t k_uOverlayPlaneRegionBackoffFrames = 120;
++		static constexpr uint32_t k_uOverlayPlaneRegionMaxFailures = 3;
++		OverlayPlaneTiles_t m_OverlayPlaneRegion; // the newest region chosen, kept while it fits (fewer plane changes)
++		OverlayPlaneTiles_t m_OverlayPlaneContent; // where the newest read composite showed something
++		bool m_bOverlayPlaneContentKnown = false; // m_OverlayPlaneContent holds for the measured layer's geometry now
++		uint64_t m_ulOverlayPlaneContentSequence = 0; // the composite m_OverlayPlaneContent was read from
++		uint64_t m_ulOverlayPlaneContentGeneration = 0; // counts changes of the measured layer's geometry
++		std::vector<uint64_t> m_OverlayPlaneMeasuredKey; // that geometry
++		uint64_t m_ulOverlayPlaneFullTime = 0; // when the newest whole-screen composite was made
++		uint64_t m_ulOverlayPlaneCompositeTime = 0; // when the newest composite was made (drm_hdr_overlay_plane_max_hz)
++		uint32_t m_uOverlayPlaneRegionBackoff = 0; // frames with whole-screen images after the planes refused a part
++		uint32_t m_uOverlayPlaneRegionFailures = 0; // refusals of a part with no part taken since
++		bool m_bOverlayPlaneRegionBroken = false; // no tile maps, or parts keep being refused: whole-screen images only
++
+ 		uint32_t m_uNextPresentCtx = 0;
+ 		DRMPresentCtx m_PresentCtxs[3];
+ 
+@@ -5729,21 +5777,206 @@ namespace gamescope
+ 			return ret;
+ 		}
+ 
+-		// The newest overlay plane image whose composite is done, at least as new as the one on screen; -1 if none.
+-		int OverlayPlaneNewestDone() const
++		// The newest overlay plane image whose composite is done and that may be shown, at least as new as the one on
++		// screen; -1 if none.
++		int OverlayPlaneNewestDone( const OverlayPlaneTiles_t &screen )
+ 		{
+-			int nNewest = m_nOverlayPlaneShown;
++			int nNewest = m_nOverlayPlaneShown >= 0 && !m_OverlayPlaneImages[ m_nOverlayPlaneShown ].bClipped ? m_nOverlayPlaneShown : -1;
+ 			for ( int i = 0; i < (int)m_OverlayPlaneImages.size(); i++ )
+ 			{
+-				const uint64_t ulSequence = m_OverlayPlaneImages[ i ].ulSequence;
+-				if ( !ulSequence || !vulkan_sequence_done( ulSequence ) )
++				OverlayPlaneImage_t &image = m_OverlayPlaneImages[ i ];
++				if ( !image.ulSequence || !vulkan_sequence_done( image.ulSequence ) )
++					continue;
++				ResolveOverlayPlaneImage( image, screen );
++				if ( image.bClipped )
+ 					continue;
+-				if ( nNewest < 0 || ulSequence > m_OverlayPlaneImages[ nNewest ].ulSequence )
++				if ( nNewest < 0 || image.ulSequence > m_OverlayPlaneImages[ nNewest ].ulSequence )
+ 					nNewest = i;
+ 			}
+ 			return nNewest;
+ 		}
+ 
++		// drm_hdr_overlay_plane_region: the region for a candidate. The whole screen when the candidate covers more
++		// than half of it; the current region when that holds the candidate and is less than twice as large (fewer
++		// changes of the plane); grown by a margin when the candidate reaches out of the current region (what grows
++		// or moves once tends to go on); else the candidate, or a single tile when nothing shows.
++		OverlayPlaneTiles_t ChooseOverlayPlaneRegion( OverlayPlaneTiles_t candidate, const OverlayPlaneTiles_t &screen )
++		{
++			candidate = candidate.Clamped( screen );
++			if ( candidate.Empty() )
++				candidate = { 0, 0, 1, 1 };
++
++			const bool bPartNow = !m_OverlayPlaneRegion.Empty() && m_OverlayPlaneRegion != screen;
++			if ( bPartNow && m_OverlayPlaneRegion.Contains( candidate ) && candidate.Area() * 2 > m_OverlayPlaneRegion.Area() )
++				candidate = m_OverlayPlaneRegion;
++			else if ( bPartNow && !m_OverlayPlaneRegion.Contains( candidate ) )
++				candidate = candidate.Grown( k_nOverlayPlaneContentMargin ).Clamped( screen );
++
++			if ( candidate.Area() * 2 > screen.Area() )
++				candidate = screen;
++
++			m_OverlayPlaneRegion = candidate;
++			return candidate;
++		}
++
++		// The tiles in which a layer can show something: where its texture lies after its offset and scale, a pixel
++		// wider each way for filtering. Nothing when the layer draws a border around its texture (that covers the
++		// rest of the screen).
++		static std::optional<OverlayPlaneTiles_t> OverlayPlaneLayerTiles( const FrameInfo_t::Layer_t &layer, const OverlayPlaneTiles_t &screen )
++		{
++			if ( layer.blackBorder || !layer.tex || !( layer.scale.x > 0.0f ) || !( layer.scale.y > 0.0f ) )
++				return std::nullopt;
++
++			// Output pixel p samples the texture at ( p + offset + 0.5 / scale ) * scale.
++			const double flTile = k_nOverlayPlaneTile;
++			auto Bound = [ & ]( double flPixel, int32_t nScreenTiles ) -> double
++			{
++				return std::clamp( flPixel, -flTile, ( nScreenTiles + 1 ) * flTile );
++			};
++			const double flX0 = Bound( -double( layer.offset.x ) - 1.0, screen.x1 );
++			const double flY0 = Bound( -double( layer.offset.y ) - 1.0, screen.y1 );
++			const double flX1 = Bound( -double( layer.offset.x ) + layer.tex->width() / double( layer.scale.x ) + 1.0, screen.x1 );
++			const double flY1 = Bound( -double( layer.offset.y ) + layer.tex->height() / double( layer.scale.y ) + 1.0, screen.y1 );
++			const OverlayPlaneTiles_t tiles = {
++				int32_t( std::floor( flX0 / flTile ) ), int32_t( std::floor( flY0 / flTile ) ),
++				int32_t( std::ceil( flX1 / flTile ) ), int32_t( std::ceil( flY1 / flTile ) ) };
++			return tiles.Clamped( screen );
++		}
++
++		// The tiles the next composite writes: those of the layers above the base layer from their geometry, and for
++		// the measured layer where the newest read composite showed something, each with a margin. The whole screen
++		// when what the measured layer shows is not known (also when nothing was shown) or was last checked over the
++		// whole screen longer than k_ulOverlayPlaneRemeasureNs ago, or when another layer covers most of the screen.
++		OverlayPlaneTiles_t OverlayPlaneCompositeTiles( const FrameInfo_t *pFrameInfo, const OverlayPlaneTiles_t &screen, uint64_t ulNow )
++		{
++			OverlayPlaneTiles_t candidate;
++			bool bMeasured = false;
++			for ( int i = 1; i < pFrameInfo->layers.count(); i++ )
++			{
++				const FrameInfo_t::Layer_t &layer = pFrameInfo->layers.get( i );
++				if ( layer.zpos == (int)g_zposExternalOverlay )
++				{
++					bMeasured = true;
++					continue;
++				}
++
++				std::optional<OverlayPlaneTiles_t> oTiles = OverlayPlaneLayerTiles( layer, screen );
++				if ( !oTiles || oTiles->Area() * 2 > screen.Area() )
++					return screen;
++				candidate = candidate.Union( oTiles->Grown( k_nOverlayPlaneGeometryMargin ) );
++			}
++
++			// A whole-screen composite leaves the region to what it shows (ResolveOverlayPlaneImage()).
++			if ( bMeasured )
++			{
++				if ( !m_bOverlayPlaneContentKnown || m_OverlayPlaneContent.Empty() || ulNow - m_ulOverlayPlaneFullTime > k_ulOverlayPlaneRemeasureNs )
++					return screen;
++				candidate = candidate.Union( m_OverlayPlaneContent.Grown( k_nOverlayPlaneContentMargin ) );
++			}
++
++			return ChooseOverlayPlaneRegion( candidate, screen );
++		}
++
++		// Once the composite into an image is done: reads its tile map for where it shows something, and whether that
++		// touches an edge of the tiles it wrote that is not an edge of the screen. Then what the layers show may reach
++		// past them: the image is never shown, and the next composite takes the whole screen even when the layers do
++		// not change. Otherwise the plane shows the tiles written, or of a whole-screen composite the region around
++		// what it shows; and what it shows becomes what the measured layer is known to show.
++		void ResolveOverlayPlaneImage( OverlayPlaneImage_t &image, const OverlayPlaneTiles_t &screen )
++		{
++			if ( image.bResolved || !image.ulSequence || !vulkan_sequence_done( image.ulSequence ) )
++				return;
++			image.bResolved = true;
++
++			if ( !image.bMapped )
++			{
++				image.scanout = image.composited;
++				return;
++			}
++
++			OverlayPlaneTiles_t content = { image.composited.x1, image.composited.y1, image.composited.x0, image.composited.y0 };
++			const uint8_t *pMap = image.pTileMap->mappedData();
++			const size_t ulPitch = image.pTileMap->rowPitch();
++			for ( int32_t y = image.composited.y0; y < image.composited.y1; y++ )
++			{
++				const uint8_t *pRow = pMap + size_t( y ) * ulPitch;
++				for ( int32_t x = image.composited.x0; x < image.composited.x1; x++ )
++				{
++					if ( !pRow[ size_t( x ) * 4 ] )
++						continue;
++					content.x0 = std::min( content.x0, x );
++					content.y0 = std::min( content.y0, y );
++					content.x1 = std::max( content.x1, x + 1 );
++					content.y1 = std::max( content.y1, y + 1 );
++				}
++			}
++			if ( content.Empty() )
++				content = {};
++
++			image.bClipped = !content.Empty() &&
++				( ( content.x0 == image.composited.x0 && image.composited.x0 > screen.x0 ) ||
++				  ( content.y0 == image.composited.y0 && image.composited.y0 > screen.y0 ) ||
++				  ( content.x1 == image.composited.x1 && image.composited.x1 < screen.x1 ) ||
++				  ( content.y1 == image.composited.y1 && image.composited.y1 < screen.y1 ) );
++			if ( image.bClipped )
++			{
++				m_bOverlayPlaneContentKnown = false;
++				m_OverlayPlaneKey.clear();
++				return;
++			}
++
++			if ( image.ulContentGeneration == m_ulOverlayPlaneContentGeneration && image.ulSequence > m_ulOverlayPlaneContentSequence )
++			{
++				m_OverlayPlaneContent = content;
++				m_ulOverlayPlaneContentSequence = image.ulSequence;
++				m_bOverlayPlaneContentKnown = true;
++			}
++
++			image.scanout = image.composited == screen ? ChooseOverlayPlaneRegion( content.Grown( k_nOverlayPlaneContentMargin ), screen ) : image.composited;
++		}
++
++		// Composites the layers above the base layer into image nTarget, the given tiles of it (the tile map too when
++		// bTileMap). False when that fails.
++		bool CompositeOverlayPlane( const FrameInfo_t *pFrameInfo, int nTarget, const OverlayPlaneTiles_t &tiles, bool bTileMap,
++			const OverlayPlaneTiles_t &screen, uint64_t ulNow )
++		{
++			FrameInfo_t overlayFrameInfo = *pFrameInfo;
++			for ( int i = 1; i < pFrameInfo->layers.count(); i++ )
++				overlayFrameInfo.layers.get( i - 1 ) = overlayFrameInfo.layers.get( i );
++			overlayFrameInfo.layers.pop();
++			overlayFrameInfo.useFSRLayer0 = false;
++			overlayFrameInfo.useNISLayer0 = false;
++			overlayFrameInfo.useSGSRLayer0 = false;
++			overlayFrameInfo.blurLayer0 = BLUR_MODE_OFF;
++
++			OverlayPlaneImage_t &image = m_OverlayPlaneImages[ nTarget ];
++			// Only a part with a tile map can tell whether it misses something.
++			const bool bMapped = bTileMap && image.pTileMap;
++			const OverlayPlaneTiles_t composited = bMapped ? tiles : screen;
++			const bool bWhole = composited == screen;
++			std::optional<uint64_t> oSequence = vulkan_composite_overlay_plane( &overlayFrameInfo, image.pTexture.get(),
++				cv_drm_hdr_overlay_plane_alpha_match, bWhole ? nullptr : &composited, bMapped ? image.pTileMap.get() : nullptr );
++			if ( !oSequence )
++			{
++				drm_log.errorf( "drm_hdr_overlay_plane: composite failed" );
++				return false;
++			}
++
++			image.ulSequence = *oSequence;
++			image.composited = composited;
++			image.scanout = composited;
++			image.ulContentGeneration = m_ulOverlayPlaneContentGeneration;
++			image.bMapped = bMapped;
++			image.bResolved = false;
++			image.bClipped = false;
++			m_nOverlayPlaneNewest = nTarget;
++			m_ulOverlayPlaneCompositeTime = ulNow;
++			// Only a whole-screen composite that is read back checks all of what the layers show.
++			if ( bWhole && bMapped )
++				m_ulOverlayPlaneFullTime = ulNow;
++			return true;
++		}
++
+ 		// HDR output without plane color management (drm_hdr_overlay_plane): the HDR10 base layer on its own plane,
+ 		// the layers above it (overlays, notifications, cursor) composited into one image on a second plane, encoded
+ 		// for the output like the full composite. That image is made again only when those layers change, into an
+@@ -5751,6 +5984,8 @@ namespace gamescope
+ 		// wait for it: the plane keeps the previous image until the new one is done, and a later frame shows it (no
+ 		// extra flip for it, which would hold back the next game image with adaptive sync). When the plane has just
+ 		// appeared, or the frame only changes the layers above, the new image is waited for.
++		// With drm_hdr_overlay_plane_region, only the tiles those layers cover are composited and scanned out (the
++		// plane's source and position rectangles); see OverlayPlaneCompositeTiles() and ResolveOverlayPlaneImage().
+ 		// Returns nothing when the frame has to be composited as a whole.
+ 		std::optional<int> PresentOverlayPlane( const FrameInfo_t *pFrameInfo )
+ 		{
+@@ -5775,9 +6010,14 @@ namespace gamescope
+ 					return std::nullopt;
+ 
+ 				image.pTexture = nullptr;
++				image.pTileMap = nullptr;
+ 				image.ulSequence = 0;
++				image.bMapped = false;
++				image.bResolved = false;
++				image.bClipped = false;
+ 				m_nOverlayPlaneNewest = -1;
+ 				m_OverlayPlaneKey.clear();
++				m_bOverlayPlaneContentKnown = false;
+ 
+ 				for ( uint32_t uFormat : { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888 } )
+ 				{
+@@ -5792,8 +6032,29 @@ namespace gamescope
+ 					m_bOverlayPlaneBroken = true;
+ 					return std::nullopt;
+ 				}
++
++				if ( !m_bOverlayPlaneRegionBroken )
++				{
++					image.pTileMap = vulkan_create_overlay_plane_tile_map( uWidth, uHeight );
++					if ( !image.pTileMap )
++					{
++						drm_log.errorf( "drm_hdr_overlay_plane: no tile map, the plane shows the whole screen" );
++						m_bOverlayPlaneRegionBroken = true;
++					}
++				}
+ 			}
+ 
++			const OverlayPlaneTiles_t screen = { 0, 0,
++				int32_t( div_roundup( uWidth, k_nOverlayPlaneTile ) ), int32_t( div_roundup( uHeight, k_nOverlayPlaneTile ) ) };
++
++			// A part of the screen only where the plane shows the image unrotated, and not with the debug markers and
++			// borders (drawn where no layer shows anything); for a while not after the planes refused a part.
++			if ( m_uOverlayPlaneRegionBackoff )
++				m_uOverlayPlaneRegionBackoff--;
++			const bool bRegion = cv_drm_hdr_overlay_plane_region && !m_bOverlayPlaneRegionBroken && !m_uOverlayPlaneRegionBackoff &&
++				!g_bRotated && g_DRM.pConnector && g_DRM.pConnector->GetCurrentOrientation() == GAMESCOPE_PANEL_ORIENTATION_0 &&
++				!( g_uCompositeDebug & ( CompositeDebugFlag::Markers | CompositeDebugFlag::PlaneBorders ) );
++
+ 			const int nLayers = pFrameInfo->layers.count();
+ 			const FrameInfo_t::Layer_t &baseLayer = pFrameInfo->layers.get( 0 );
+ 			const std::array<uint64_t, 3> baseKey = { (uintptr_t)baseLayer.tex.get(), baseLayer.ulCommitID, (uintptr_t)baseLayer.acquirePoint.get() };
+@@ -5839,11 +6100,51 @@ namespace gamescope
+ 					bAlwaysNew = true;
+ 			}
+ 
+-			if ( bAlwaysNew || key != m_OverlayPlaneKey )
++			// What the measured layer is known to show holds for its geometry only.
++			std::vector<uint64_t> measuredKey;
++			for ( int i = 1; i < nLayers; i++ )
++			{
++				const FrameInfo_t::Layer_t &layer = pFrameInfo->layers.get( i );
++				if ( layer.zpos != (int)g_zposExternalOverlay )
++					continue;
++				measuredKey.push_back( layer.tex ? layer.tex->width() : 0u );
++				measuredKey.push_back( layer.tex ? layer.tex->height() : 0u );
++				for ( float flValue : { layer.offset.x, layer.offset.y, layer.scale.x, layer.scale.y } )
++				{
++					uint32_t uBits;
++					memcpy( &uBits, &flValue, sizeof( uBits ) );
++					measuredKey.push_back( uBits );
++				}
++			}
++			if ( measuredKey != m_OverlayPlaneMeasuredKey )
++			{
++				m_OverlayPlaneMeasuredKey = std::move( measuredKey );
++				m_ulOverlayPlaneContentGeneration++;
++				m_bOverlayPlaneContentKnown = false;
++			}
++
++			// Finished composites first: one that missed something asks for a new composite.
++			for ( OverlayPlaneImage_t &image : m_OverlayPlaneImages )
++				ResolveOverlayPlaneImage( image, screen );
++
++			bool bComposite = bAlwaysNew || key != m_OverlayPlaneKey;
++
++			// drm_hdr_overlay_plane_max_hz: a frame with a new base layer image need not show the newest layers above
++			// it; the plane keeps its image, and a repaint is asked for in case no later frame comes.
++			const uint64_t ulNow = get_time_in_nanos();
++			const int nMaxHz = cv_drm_hdr_overlay_plane_max_hz;
++			if ( bComposite && bNewBase && m_nOverlayPlaneShown >= 0 && nMaxHz > 0 &&
++			     ulNow - m_ulOverlayPlaneCompositeTime < 1'000'000'000ull / uint64_t( nMaxHz ) )
++			{
++				bComposite = false;
++				request_overlay_plane_repaint();
++			}
++
++			if ( bComposite )
+ 			{
+ 				// Not the image on screen, nor the newest done one that may go there next, nor one still being
+ 				// written; of the others the oldest. With none free (the GPU is behind) the next frame tries again.
+-				const int nNext = OverlayPlaneNewestDone();
++				const int nNext = OverlayPlaneNewestDone( screen );
+ 				int nTarget = -1;
+ 				for ( int i = 0; i < (int)m_OverlayPlaneImages.size(); i++ )
+ 				{
+@@ -5856,26 +6157,10 @@ namespace gamescope
+ 
+ 				if ( nTarget >= 0 )
+ 				{
+-					FrameInfo_t overlayFrameInfo = *pFrameInfo;
+-					for ( int i = 1; i < nLayers; i++ )
+-						overlayFrameInfo.layers.get( i - 1 ) = overlayFrameInfo.layers.get( i );
+-					overlayFrameInfo.layers.pop();
+-					overlayFrameInfo.useFSRLayer0 = false;
+-					overlayFrameInfo.useNISLayer0 = false;
+-					overlayFrameInfo.useSGSRLayer0 = false;
+-					overlayFrameInfo.blurLayer0 = BLUR_MODE_OFF;
+-
+-					std::optional<uint64_t> oSequence = vulkan_composite_overlay_plane( &overlayFrameInfo,
+-						m_OverlayPlaneImages[ nTarget ].pTexture.get(), cv_drm_hdr_overlay_plane_alpha_match );
+-					if ( !oSequence )
+-					{
+-						drm_log.errorf( "drm_hdr_overlay_plane: composite failed" );
++					const OverlayPlaneTiles_t tiles = bRegion ? OverlayPlaneCompositeTiles( pFrameInfo, screen, ulNow ) : screen;
++					if ( !CompositeOverlayPlane( pFrameInfo, nTarget, tiles, bRegion, screen, ulNow ) )
+ 						return std::nullopt;
+-					}
+-
+-					m_OverlayPlaneImages[ nTarget ].ulSequence = *oSequence;
+-					m_nOverlayPlaneNewest = nTarget;
+-					m_OverlayPlaneKey = std::move( key );
++					m_OverlayPlaneKey = key;
+ 				}
+ 			}
+ 
+@@ -5893,12 +6178,30 @@ namespace gamescope
+ 					vulkan_wait( ulSequence, true );
+ 					bWaited = true;
+ 				}
++				ResolveOverlayPlaneImage( m_OverlayPlaneImages[ nShow ], screen );
++
++				if ( m_OverlayPlaneImages[ nShow ].bClipped )
++				{
++					// What the layers show outgrew the tiles composited: the whole screen into the same image (done,
++					// and never shown), waited for too.
++					if ( !CompositeOverlayPlane( pFrameInfo, nShow, screen, bRegion, screen, get_time_in_nanos() ) )
++						return std::nullopt;
++					m_OverlayPlaneKey = key;
++					vulkan_wait( m_OverlayPlaneImages[ nShow ].ulSequence, true );
++					bWaited = true;
++					ResolveOverlayPlaneImage( m_OverlayPlaneImages[ nShow ], screen );
++				}
+ 			}
+ 			else
+ 			{
+-				nShow = OverlayPlaneNewestDone();
++				nShow = OverlayPlaneNewestDone( screen );
++				if ( nShow < 0 )
++					return std::nullopt;
+ 			}
+ 
++			const OverlayPlaneImage_t &shownImage = m_OverlayPlaneImages[ nShow ];
++			const bool bPart = shownImage.scanout != screen;
++
+ 			FrameInfo_t planesFrameInfo = {};
+ 			planesFrameInfo.allowVRR = pFrameInfo->allowVRR;
+ 			planesFrameInfo.outputEncodingEOTF = pFrameInfo->outputEncodingEOTF;
+@@ -5908,11 +6211,18 @@ namespace gamescope
+ 			*pBaseLayer = baseLayer;
+ 
+ 			FrameInfo_t::Layer_t *pOverlayLayer = planesFrameInfo.layers.push();
+-			pOverlayLayer->tex = m_OverlayPlaneImages[ nShow ].pTexture.get();
++			pOverlayLayer->tex = shownImage.pTexture.get();
+ 			pOverlayLayer->zpos = g_zposOverlay;
+ 			pOverlayLayer->filter = GamescopeUpscaleFilter::NEAREST;
+ 			pOverlayLayer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
+ 			pOverlayLayer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
++			if ( bPart )
++			{
++				pOverlayLayer->scanoutX = uint32_t( shownImage.scanout.x0 * k_nOverlayPlaneTile );
++				pOverlayLayer->scanoutY = uint32_t( shownImage.scanout.y0 * k_nOverlayPlaneTile );
++				pOverlayLayer->scanoutWidth = std::min( uint32_t( shownImage.scanout.x1 * k_nOverlayPlaneTile ), uWidth ) - pOverlayLayer->scanoutX;
++				pOverlayLayer->scanoutHeight = std::min( uint32_t( shownImage.scanout.y1 * k_nOverlayPlaneTile ), uHeight ) - pOverlayLayer->scanoutY;
++			}
+ 
+ 			std::shared_ptr<gamescope::BackendBlob> pPendingModeId = g_DRM.pending.mode_id;
+ 			int ret = drm_prepare( &g_DRM, false, &planesFrameInfo );
+@@ -5923,6 +6233,33 @@ namespace gamescope
+ 				if ( g_DRM.needs_modeset )
+ 					g_DRM.pending.mode_id = pPendingModeId;
+ 
++				if ( bPart )
++				{
++					// The planes do not take a part of the image: this frame is composited as a whole, the next ones
++					// get whole-screen images on the plane for a while (for good after a few refusals in a row).
++					static bool s_bLoggedRefused = false;
++					if ( !std::exchange( s_bLoggedRefused, true ) )
++						drm_log.infof( "drm_hdr_overlay_plane: the planes do not take a %ux%u part of the image at %u,%u (%s), whole-screen images for a while",
++							pOverlayLayer->scanoutWidth, pOverlayLayer->scanoutHeight, pOverlayLayer->scanoutX, pOverlayLayer->scanoutY, strerror( -ret ) );
++					m_uOverlayPlaneRegionBackoff = k_uOverlayPlaneRegionBackoffFrames;
++					if ( ++m_uOverlayPlaneRegionFailures >= k_uOverlayPlaneRegionMaxFailures )
++					{
++						drm_log.infof( "drm_hdr_overlay_plane: parts of the image refused %u times, whole-screen images from now on", m_uOverlayPlaneRegionFailures );
++						m_bOverlayPlaneRegionBroken = true;
++					}
++					// The images made so far: a whole-screen composite is shown whole, a part never.
++					for ( OverlayPlaneImage_t &image : m_OverlayPlaneImages )
++					{
++						image.bMapped = false;
++						if ( image.composited == screen )
++							image.scanout = screen;
++						else
++							image.bClipped = true;
++					}
++					m_OverlayPlaneKey.clear();
++					return std::nullopt;
++				}
++
+ 				// The planes do not take this frame: composited as a whole for a while, then tried again.
+ 				static bool s_bLogged = false;
+ 				if ( !std::exchange( s_bLogged, true ) )
+@@ -5941,11 +6278,20 @@ namespace gamescope
+ 				static bool s_bLogged = false;
+ 				if ( !std::exchange( s_bLogged, true ) )
+ 				{
+-					const uint32_t uFormat = m_OverlayPlaneImages[ nShow ].pTexture->drmFormat();
++					const uint32_t uFormat = shownImage.pTexture->drmFormat();
+ 					drm_log.infof( "drm_hdr_overlay_plane: HDR10 base layer scanned out, %d layer(s) above it on a second plane (%ux%u %.4s)",
+ 						nLayers - 1, uWidth, uHeight, (const char *)&uFormat );
+ 				}
+ 
++				if ( bPart )
++				{
++					m_uOverlayPlaneRegionFailures = 0;
++					static bool s_bLoggedTaken = false;
++					if ( !std::exchange( s_bLoggedTaken, true ) )
++						drm_log.infof( "drm_hdr_overlay_plane: the plane shows a %ux%u part of the image at %u,%u",
++							pOverlayLayer->scanoutWidth, pOverlayLayer->scanoutHeight, pOverlayLayer->scanoutX, pOverlayLayer->scanoutY );
++				}
++
+ 				m_nOverlayPlaneShown = nShow;
+ 				m_OverlayPlaneBaseKey = baseKey;
+ 			}
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index a55e6e41..cc382d0a 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -1196,6 +1196,8 @@ VkPipeline CVulkanDevice::compilePipeline(uint32_t layerCount, uint32_t ycbcrMas
+ 
+ 	VkComputePipelineCreateInfo computePipelineCreateInfo = {
+ 		.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
++		// The overlay plane composite dispatches only the tiles of its region, from their offset.
++		.flags = ( composite_debug & CompositeDebugFlag::PlaneEncodedAlpha ) ? VkPipelineCreateFlags( VK_PIPELINE_CREATE_DISPATCH_BASE_BIT ) : 0u,
+ 		.stage = {
+ 			.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+ 			.stage = VK_SHADER_STAGE_COMPUTE_BIT,
+@@ -1691,6 +1693,13 @@ void CVulkanCmdBuffer::bindTarget(gamescope::Rc<CVulkanTexture> target)
+ 		m_textureRefs.emplace_back(std::move(target));
+ }
+ 
++void CVulkanCmdBuffer::bindTarget2(gamescope::Rc<CVulkanTexture> target)
++{
++	m_target2 = target.get();
++	if (target)
++		m_textureRefs.emplace_back(std::move(target));
++}
++
+ void CVulkanCmdBuffer::clearState()
+ {
+ 	for (auto& texture : m_boundTextures)
+@@ -1700,6 +1709,7 @@ void CVulkanCmdBuffer::clearState()
+ 		sampler = {};
+ 
+ 	m_target = nullptr;
++	m_target2 = nullptr;
+ 	m_useSrgb.reset();
+ }
+ 
+@@ -1718,7 +1728,7 @@ void CVulkanCmdBuffer::bindPipeline(VkPipeline pipeline)
+ 	m_device->vk.CmdBindPipeline(m_cmdBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ }
+ 
+-void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
++void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t baseX, uint32_t baseY)
+ {
+ 	for (auto src : m_boundTextures)
+ 	{
+@@ -1727,6 +1737,9 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 	}
+ 	assert(m_target != nullptr);
+ 	prepareDestImage(m_target);
++	assert(m_target2 == nullptr || !m_target->isYcbcr());
++	if (m_target2)
++		prepareDestImage(m_target2);
+ 	insertBarrier();
+ 
+ 	VkDescriptorSet descriptorSet = m_device->descriptorSet( this );
+@@ -1853,6 +1866,12 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 	{
+ 		targetDescriptors[0].imageView = m_target->srgbView();
+ 		targetDescriptors[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++
++		if (m_target2)
++		{
++			targetDescriptors[1].imageView = m_target2->srgbView();
++			targetDescriptors[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++		}
+ 	}
+ 	else
+ 	{
+@@ -1867,9 +1886,14 @@ void CVulkanCmdBuffer::dispatch(uint32_t x, uint32_t y, uint32_t z)
+ 
+ 	m_device->vk.CmdBindDescriptorSets(m_cmdBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_device->pipelineLayout(), 0, 1, &descriptorSet, 0, nullptr);
+ 
+-	m_device->vk.CmdDispatch(m_cmdBuffer, x, y, z);
++	if (baseX || baseY)
++		m_device->vk.CmdDispatchBase(m_cmdBuffer, baseX, baseY, 0, x, y, z);
++	else
++		m_device->vk.CmdDispatch(m_cmdBuffer, x, y, z);
+ 
+ 	markDirty(m_target);
++	if (m_target2)
++		markDirty(m_target2);
+ }
+ 
+ void CVulkanCmdBuffer::copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst)
+@@ -4805,13 +4829,86 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_overlay_plane_image( uint32_t
+ 	return pImage;
+ }
+ 
+-std::optional<uint64_t> vulkan_composite_overlay_plane( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pTarget, bool bAlphaMatch )
++gamescope::OwningRc<CVulkanTexture> vulkan_create_overlay_plane_tile_map( uint32_t uWidth, uint32_t uHeight )
++{
++	// One texel per tile of the output, written by the composite and read on the CPU: linear and host-visible.
++	VkFormatProperties props;
++	g_device.vk.GetPhysicalDeviceFormatProperties( g_device.physDev(), DRMFormatToVulkan( DRM_FORMAT_ABGR8888, false ), &props );
++	if ( !( props.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT ) )
++		return nullptr;
++
++	CVulkanTexture::createFlags flags;
++	flags.bMappable = true;
++	flags.bStorage = true;
++
++	gamescope::OwningRc<CVulkanTexture> pMap = new CVulkanTexture();
++	if ( !pMap->BInit( div_roundup( uWidth, k_nOverlayPlaneTile ), div_roundup( uHeight, k_nOverlayPlaneTile ), 1u, DRM_FORMAT_ABGR8888, flags ) ||
++	     !pMap->mappedData() )
++		return nullptr;
++
++	return pMap;
++}
++
++std::optional<uint64_t> vulkan_composite_overlay_plane( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pTarget, bool bAlphaMatch,
++	const OverlayPlaneTiles_t *pTiles, gamescope::Rc<CVulkanTexture> pTileMap )
+ {
++	// vulkan_composite()'s plain path (this path has no upscaler, blur or reshade) with the two shader flags, for the
++	// whole image or only the tiles asked for: those are dispatched from their offset, so that every pixel is
++	// composited exactly as in a whole-image pass.
+ 	const uint32_t uCompositeDebug = g_uCompositeDebug;
+ 	g_uCompositeDebug |= CompositeDebugFlag::PlaneEncodedAlpha | ( bAlphaMatch ? CompositeDebugFlag::PlaneAlphaMatch : 0u );
+-	std::optional<uint64_t> oSequence = vulkan_composite( frameInfo, nullptr, false, pTarget, false );
++
++	EOTF outputTF = frameInfo->outputEncodingEOTF;
++	if ( !frameInfo->applyOutputColorMgmt )
++		outputTF = EOTF_Count;
++
++	auto cmdBuffer = g_device.commandBuffer();
++
++	for ( int i = 0; i < frameInfo->layers.count(); i++ )
++	{
++		const FrameInfo_t::Layer_t &layer = frameInfo->layers.get( i );
++		if ( layer.acquirePoint )
++			cmdBuffer->AddDependency( layer.acquirePoint->GetTimeline()->ToVkSemaphore(), layer.acquirePoint->GetPoint() );
++	}
++
++	const std::optional<uint32_t> oTimingSlot = CompositeTimingBegin( cmdBuffer.get() );
++
++	for ( uint32_t i = 0; i < EOTF_Count; i++ )
++		cmdBuffer->bindColorMgmtLuts( i, frameInfo->shaperLut[i], frameInfo->lut3D[i] );
++
++	cmdBuffer->bindPipeline( g_device.pipeline( SHADER_TYPE_BLIT, frameInfo->layers.count(), frameInfo->ycbcrMask(), 0u, frameInfo->colorspaceMask(), outputTF ) );
++	bind_all_layers( cmdBuffer.get(), frameInfo );
++	cmdBuffer->bindTarget( pTarget );
++	cmdBuffer->bindTarget2( pTileMap );
++	cmdBuffer->uploadConstants<BlitPushData_t>( frameInfo, 0u );
++
+ 	g_uCompositeDebug = uCompositeDebug;
+-	return oSequence;
++
++	const OverlayPlaneTiles_t tiles = pTiles ? *pTiles : OverlayPlaneTiles_t{ 0, 0,
++		int32_t( div_roundup( pTarget->width(), k_nOverlayPlaneTile ) ), int32_t( div_roundup( pTarget->height(), k_nOverlayPlaneTile ) ) };
++	assert( !tiles.Empty() && tiles.x0 >= 0 && tiles.y0 >= 0 );
++	cmdBuffer->dispatch( uint32_t( tiles.x1 - tiles.x0 ), uint32_t( tiles.y1 - tiles.y0 ), 1, uint32_t( tiles.x0 ), uint32_t( tiles.y0 ) );
++
++	if ( pTileMap )
++	{
++		// The backend reads the tile map on the CPU once this is done.
++		VkMemoryBarrier barrier = {
++			.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
++			.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
++			.dstAccessMask = VK_ACCESS_HOST_READ_BIT,
++		};
++		g_device.vk.CmdPipelineBarrier( cmdBuffer->rawBuffer(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
++			0, 1, &barrier, 0, nullptr, 0, nullptr );
++	}
++
++	if ( oTimingSlot )
++		CompositeTimingEnd( cmdBuffer.get(), *oTimingSlot, pTiles ? "overlay plane tiles" : "overlay plane", nullptr, nullptr );
++
++	uint64_t sequence = g_device.submit( std::move( cmdBuffer ) );
++	if ( oTimingSlot )
++		g_CompositeTiming.pending.back().ulSeqNo = sequence;
++
++	return sequence;
+ }
+ 
+ bool vulkan_has_drm_props()
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 336dda91..30c4b746 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -2,6 +2,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <atomic>
+ #include <stdint.h>
+ #include <memory>
+@@ -342,6 +343,13 @@ struct FrameInfo_t
+ 		// texture alone does not tell new contents.
+ 		uint64_t ulCommitID = 0;
+ 
++		// DRM scanout of only this part of tex (texels; scale 1 and no offset), shown where it lies in
++		// tex: the region of the HDR overlay plane. A width of 0 scans out the whole texture.
++		uint32_t scanoutX = 0;
++		uint32_t scanoutY = 0;
++		uint32_t scanoutWidth = 0;
++		uint32_t scanoutHeight = 0;
++
+ 		GamescopeAppTextureColorspace colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+ 
+ 		bool isYcbcr() const
+@@ -474,6 +482,45 @@ namespace CompositeDebugFlag
+ 	static constexpr uint32_t PlaneAlphaMatch = 1u << 9;
+ };
+ 
++// The HDR overlay plane composite works in tiles of this many pixels square (the composite shader's workgroup): it
++// composites whole tiles, and marks in a tile map (one texel per tile) the tiles where its result shows something.
++static constexpr int32_t k_nOverlayPlaneTile = 8;
++
++// A rectangle of those tiles: [x0, x1) x [y0, y1).
++struct OverlayPlaneTiles_t
++{
++	int32_t x0 = 0;
++	int32_t y0 = 0;
++	int32_t x1 = 0;
++	int32_t y1 = 0;
++
++	bool operator==( const OverlayPlaneTiles_t & ) const = default;
++
++	bool Empty() const { return x1 <= x0 || y1 <= y0; }
++	int64_t Area() const { return Empty() ? 0 : int64_t( x1 - x0 ) * int64_t( y1 - y0 ); }
++	bool Contains( const OverlayPlaneTiles_t &other ) const
++	{
++		return other.Empty() || ( x0 <= other.x0 && y0 <= other.y0 && other.x1 <= x1 && other.y1 <= y1 );
++	}
++	OverlayPlaneTiles_t Union( const OverlayPlaneTiles_t &other ) const
++	{
++		if ( other.Empty() )
++			return *this;
++		if ( Empty() )
++			return other;
++		return { std::min( x0, other.x0 ), std::min( y0, other.y0 ), std::max( x1, other.x1 ), std::max( y1, other.y1 ) };
++	}
++	OverlayPlaneTiles_t Grown( int32_t nTiles ) const
++	{
++		return Empty() ? *this : OverlayPlaneTiles_t{ x0 - nTiles, y0 - nTiles, x1 + nTiles, y1 + nTiles };
++	}
++	OverlayPlaneTiles_t Clamped( const OverlayPlaneTiles_t &bounds ) const
++	{
++		const OverlayPlaneTiles_t result = { std::max( x0, bounds.x0 ), std::max( y0, bounds.y0 ), std::min( x1, bounds.x1 ), std::min( y1, bounds.y1 ) };
++		return result.Empty() ? OverlayPlaneTiles_t{} : result;
++	}
++};
++
+ VkInstance vulkan_get_instance(void);
+ bool vulkan_init(VkInstance instance, VkSurfaceKHR surface);
+ bool vulkan_init_formats(void);
+@@ -487,9 +534,13 @@ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamesco
+ void vulkan_wait( uint64_t ulSeqNo, bool bReset );
+ bool vulkan_sequence_done( uint64_t ulSeqNo );
+ // An image for a display plane over the base layer (storage, scanout), and the composite of frameInfo's layers into
+-// it, encoded for a plane that blends on encoded values.
++// it, encoded for a plane that blends on encoded values. With pTiles, only those tiles of the image are composited (the
++// rest is left undefined); with pTileMap (vulkan_create_overlay_plane_tile_map), each composited tile's texel in it is
++// set to 1 when the result shows something in that tile and to 0 when not.
+ gamescope::OwningRc<CVulkanTexture> vulkan_create_overlay_plane_image( uint32_t uWidth, uint32_t uHeight, uint32_t uDRMFormat );
+-std::optional<uint64_t> vulkan_composite_overlay_plane( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pTarget, bool bAlphaMatch );
++gamescope::OwningRc<CVulkanTexture> vulkan_create_overlay_plane_tile_map( uint32_t uWidth, uint32_t uHeight );
++std::optional<uint64_t> vulkan_composite_overlay_plane( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pTarget, bool bAlphaMatch,
++	const OverlayPlaneTiles_t *pTiles = nullptr, gamescope::Rc<CVulkanTexture> pTileMap = nullptr );
+ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer, bool b8bpc = false );
+ bool vulkan_ensure_8bpc_output_images();
+ gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
+@@ -778,6 +829,7 @@ static inline uint32_t div_roundup(uint32_t x, uint32_t y)
+ 	VK_FUNC(CmdCopyBufferToImage) \
+ 	VK_FUNC(CmdCopyImage) \
+ 	VK_FUNC(CmdDispatch) \
++	VK_FUNC(CmdDispatchBase) \
+ 	VK_FUNC(CmdDraw) \
+ 	VK_FUNC(CmdEndRendering) \
+ 	VK_FUNC(CmdPipelineBarrier) \
+@@ -1036,11 +1088,14 @@ public:
+ 	void setSamplerNearest(uint32_t slot, bool nearest);
+ 	void setSamplerUnnormalized(uint32_t slot, bool unnormalized);
+ 	void bindTarget(gamescope::Rc<CVulkanTexture> target);
++	// A second storage image, at binding 2, for a target that is not YCbCr (the overlay plane's tile map).
++	void bindTarget2(gamescope::Rc<CVulkanTexture> target);
+ 	void clearState();
+ 	template<class PushData, class... Args>
+ 	void uploadConstants(Args&&... args);
+ 	void bindPipeline(VkPipeline pipeline);
+-	void dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1);
++	// A non-zero base workgroup needs a pipeline made with VK_PIPELINE_CREATE_DISPATCH_BASE_BIT.
++	void dispatch(uint32_t x, uint32_t y = 1, uint32_t z = 1, uint32_t baseX = 0, uint32_t baseY = 0);
+ 	void copyImage(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst);
+ 	void copyImageRegions(gamescope::Rc<CVulkanTexture> src, gamescope::Rc<CVulkanTexture> dst, std::span<const VkImageCopy> regions);
+ 	void copyBufferToImage(VkBuffer buffer, VkDeviceSize offset, uint32_t stride, gamescope::Rc<CVulkanTexture> dst);
+@@ -1084,6 +1139,7 @@ private:
+ 	std::bitset<VKR_SAMPLER_SLOTS> m_useSrgb;
+ 	std::array<SamplerState, VKR_SAMPLER_SLOTS> m_samplerState;
+ 	CVulkanTexture *m_target;
++	CVulkanTexture *m_target2 = nullptr;
+ 
+ 	std::array<CVulkanTexture *, VKR_LUT3D_COUNT> m_shaperLut;
+ 	std::array<CVulkanTexture *, VKR_LUT3D_COUNT> m_lut3D;
+diff --git a/src/shaders/cs_composite_blit.comp b/src/shaders/cs_composite_blit.comp
+index a4bf49c1..142b07a5 100644
+--- a/src/shaders/cs_composite_blit.comp
++++ b/src/shaders/cs_composite_blit.comp
+@@ -42,10 +42,57 @@ vec4 encodeForPlaneBlend(vec4 value) {
+     return vec4(encoded * a, a);
+ }
+ 
++// The plane path also tells where its result shows something: in the tile map at binding 2 (this path has no chroma
++// plane), the texel of each 8x8 tile it composites, i.e. of each workgroup, is set to 1 when any pixel of the tile has
++// an alpha above 0, and to 0 when none has. The backend finds the plane's region from it.
++shared uint s_tileShows;
++
++void compositeForPlane(uvec2 coord, uvec2 outSize) {
++    if (gl_LocalInvocationIndex == 0u)
++        s_tileShows = 0u;
++    barrier();
++
++    if (coord.x < outSize.x && coord.y < outSize.y) {
++        vec2 uv = vec2(coord);
++        vec4 outputValue = vec4(0.0f);
++
++        if (checkDebugFlag(compositedebug_PlaneBorders))
++            outputValue = vec4(1.0f, 0.0f, 0.0f, 0.0f);
++
++        // Layer 0 is blended like the others: the result keeps the alpha of all layers.
++        if (c_layerCount > 0)
++            outputValue = BlendLayer( 0, outputValue, sampleLayer(0, uv), u_opacity[0] );
++
++        for (int i = 1; i < c_layerCount; i++) {
++            vec4 layerColor = sampleLayer(i, uv);
++            outputValue = BlendLayer( i, outputValue, layerColor, u_opacity[i] );
++        }
++
++        outputValue = encodeForPlaneBlend(outputValue);
++        imageStore(dst, rotateOutputCoord(coord, u_rotation), outputValue);
++
++        // Indicator to quickly tell if we're in the compositing path or not.
++        if (checkDebugFlag(compositedebug_Markers))
++            compositing_debug(coord, u_rotation);
++
++        if (outputValue.a > 0.0f)
++            atomicOr(s_tileShows, 1u);
++    }
++
++    barrier();
++    if (gl_LocalInvocationIndex == 0u)
++        imageStore(dst_chroma, ivec2(gl_WorkGroupID.xy), vec4(float(s_tileShows)));
++}
++
+ void main() {
+     uvec2 coord = uvec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y);
+     uvec2 outSize = outputLogicalSize(u_rotation);
+ 
++    if (checkDebugFlag(compositedebug_PlaneEncodedAlpha)) {
++        compositeForPlane(coord, outSize);
++        return;
++    }
++
+     if (coord.x >= outSize.x || coord.y >= outSize.y)
+         return;
+ 
+@@ -56,10 +103,7 @@ void main() {
+         outputValue = vec4(1.0f, 0.0f, 0.0f, 0.0f);
+ 
+     if (c_layerCount > 0) {
+-        if (checkDebugFlag(compositedebug_PlaneEncodedAlpha))
+-            outputValue = BlendLayer( 0, outputValue, sampleLayer(0, uv), u_opacity[0] );
+-        else
+-            outputValue = sampleLayer(0, uv) * u_opacity[0];
++        outputValue = sampleLayer(0, uv) * u_opacity[0];
+     }
+ 
+     for (int i = 1; i < c_layerCount; i++) {
+@@ -67,10 +111,7 @@ void main() {
+         outputValue = BlendLayer( i, outputValue, layerColor, u_opacity[i] );
+     }
+ 
+-    if (checkDebugFlag(compositedebug_PlaneEncodedAlpha))
+-        outputValue = encodeForPlaneBlend(outputValue);
+-    else
+-        outputValue.rgb = encodeOutputColor(outputValue.rgb);
++    outputValue.rgb = encodeOutputColor(outputValue.rgb);
+     imageStore(dst, rotateOutputCoord(coord, u_rotation), outputValue);
+ 
+     // Indicator to quickly tell if we're in the compositing path or not.
+diff --git a/src/shaders/descriptor_set.h b/src/shaders/descriptor_set.h
+index f2482fb0..a28470f8 100644
+--- a/src/shaders/descriptor_set.h
++++ b/src/shaders/descriptor_set.h
+@@ -36,7 +36,7 @@ const uint compositedebug_Heatmap_Hard = 1u << 4; // If compositedebug_Heatmap i
+ const uint compositedebug_Markers_Partial = 1u << 5; // If compositedebug_Heatmap is set, use a heatmap with specialized hard flagging
+ //const uint compositedebug_Tonemap_Reinhard = 1u << 7; // Use Reinhard tonemapping instead of Uncharted.
+ // Not for debugging: the layers above the base layer, composited for a display plane that blends encoded values.
+-const uint compositedebug_PlaneEncodedAlpha = 1u << 8; // store the encoded colour premultiplied by alpha
++const uint compositedebug_PlaneEncodedAlpha = 1u << 8; // store the encoded colour premultiplied by alpha; tile map at binding 2
+ const uint compositedebug_PlaneAlphaMatch = 1u << 9; // with an alpha that matches the linear-light blend over a reference
+ 
+ bool checkDebugFlag(uint flag) {
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index eff675ea..caff0dd6 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -8909,6 +8909,14 @@ void force_repaint( void )
+ 	nudge_steamcompmgr();
+ }
+ 
++// Asked for during a paint, taken up once that paint is done.
++static std::atomic<bool> g_bOverlayPlaneRepaint{false};
++
++void request_overlay_plane_repaint( void )
++{
++	g_bOverlayPlaneRepaint = true;
++}
++
+ static void ClearUpscaleImages( global_focus_t *pFocus )
+ {
+ 	pFocus->UpscaleImages.clear();
+@@ -11707,6 +11715,10 @@ steamcompmgr_main(int argc, char **argv)
+ 			hasRepaintNonBasePlane = false;
+ 			nIgnoredOverlayRepaints = 0;
+ 
++			// A change the HDR overlay plane put off (drm_hdr_overlay_plane_max_hz) is painted like an overlay commit.
++			if ( g_bOverlayPlaneRepaint.exchange( false ) )
++				hasRepaintNonBasePlane = true;
++
+ 			{
+ 				gamescope::CScriptScopedLock script;
+ 				script.Manager().CallHook( "OnPostPaint" );
+diff --git a/src/steamcompmgr.hpp b/src/steamcompmgr.hpp
+index 29ab280d..6529bcaa 100644
+--- a/src/steamcompmgr.hpp
++++ b/src/steamcompmgr.hpp
+@@ -141,6 +141,8 @@ extern uint64_t g_lastWinSeq;
+ void nudge_steamcompmgr( void );
+ void MakeFocusDirty();
+ void force_repaint( void );
++// The HDR overlay plane put off a change of the layers above the base layer: paint again as for an overlay commit.
++void request_overlay_plane_repaint( void );
+ 
+ // Per-connector stat snapshot for typed mangoapp streams.
+ struct MangoappSnapshot_t
+-- 
+2.56.0
+

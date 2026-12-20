@@ -1,0 +1,38 @@
+From d9516cec6a2e931dd958a828f4ce827316869966 Mon Sep 17 00:00:00 2001
+From: PPPPatrick0 <183289659+PPPPatrick0@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 19:15:15 +0900
+Subject: [PATCH 2/4] vulkan: ask for high queue priority before falling back
+ to regular priority
+
+With CAP_SYS_NICE, vkCreateDevice asks for realtime-priority queues and, when that is not permitted,
+falls back to regular priority. The xe kernel driver gives user space no more than high priority (and
+that only with CAP_SYS_NICE), so on Intel GPUs the compositor always ended up at regular priority.
+Retry with high priority first; the existing fallbacks follow if that is refused too.
+---
+ src/rendervulkan.cpp | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index f34b2f71..c6ba0eb6 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -687,6 +687,16 @@ bool CVulkanDevice::createDevice()
+ 
+ 	VkResult res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
+ 	if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
++	{
++		// Some kernel drivers give user space no more than high priority, even with
++		// CAP_SYS_NICE (xe). Ask for that before giving up the priority.
++		fprintf(stderr, "vkCreateDevice failed with a realtime-priority queue. Trying high priority.\n");
++		queueCreateInfoEXT.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_HIGH_EXT;
++		res = vk.CreateDevice(physDev(), &deviceCreateInfo, nullptr, &m_device);
++		if ( res == VK_SUCCESS )
++			fprintf(stderr, "vkCreateDevice: using high-priority queues.\n");
++	}
++	if ( res == VK_ERROR_NOT_PERMITTED_KHR && gamescope::Process::HasCapSysNice() )
+ 	{
+ 		fprintf(stderr, "vkCreateDevice failed with a high-priority queue (general + compute). Falling back to regular priority (general).\n");
+ 		queueCreateInfos[1].pNext = nullptr;
+-- 
+2.56.0
+

@@ -1,0 +1,549 @@
+From fb0a426f7eb6c74f73245620660af1603cf56782 Mon Sep 17 00:00:00 2001
+From: PPPPatrick0 <183289659+PPPPatrick0@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:47:06 +0900
+Subject: [PATCH 3/4] DRM: show the layers above an HDR10 game on a second
+ plane without plane color management
+
+With HDR output and no plane color management (no AMD_PLANE_CTM / AMD_PLANE_BLEND_TF, e.g. Intel xe),
+any layer above the game (the performance overlay, the Steam overlay or quick access menu, a
+notification, the cursor) made Present() composite the whole frame, every frame.
+
+Present() now scans out the game's HDR10 layer on the primary plane and composites only the layers
+above it into one image on a second plane, with the full composite's per-layer transforms, encoded as
+PQ. The planes are blended on these encoded values, so the image holds the encoded colour
+premultiplied by alpha, with an alpha for which that blend matches the composite's linear-light blend
+over mid-grey content (drm_hdr_overlay_plane_alpha_match, default 1); a translucent dark background
+would otherwise look far darker than when composited.
+
+The image is composited again only when one of those layers changes, into one of three images that is
+neither on screen nor about to be. A frame with a new game image does not wait for that composite:
+the plane keeps the previous image until the new one is done, and a later frame shows it (an extra
+flip for it would hold back the next game image with adaptive sync). When the plane has just
+appeared, or only the layers above changed, the composite is waited for. Whatever the planes or the
+frame do not allow is composited as a whole, as before. SDR output and backends with plane color
+management are unchanged. The convar drm_hdr_overlay_plane (default 1) turns it off at runtime.
+---
+ src/Backends/DRMBackend.cpp        | 270 ++++++++++++++++++++++++++++-
+ src/rendervulkan.cpp               |  32 ++++
+ src/rendervulkan.hpp               |  12 ++
+ src/shaders/cs_composite_blit.comp |  33 +++-
+ src/shaders/descriptor_set.h       |   3 +
+ src/steamcompmgr.cpp               |   2 +
+ 6 files changed, 346 insertions(+), 6 deletions(-)
+
+diff --git a/src/Backends/DRMBackend.cpp b/src/Backends/DRMBackend.cpp
+index 22043482..c5855ae5 100644
+--- a/src/Backends/DRMBackend.cpp
++++ b/src/Backends/DRMBackend.cpp
+@@ -10,6 +10,7 @@
+ #include <stdlib.h>
+ #include <poll.h>
+ 
++#include <array>
+ #include <atomic>
+ #include <cassert>
+ #include <cinttypes>
+@@ -66,6 +67,8 @@ extern int g_nPreferredOutputHeight;
+ gamescope::ConVar<bool> cv_drm_single_plane_optimizations( "drm_single_plane_optimizations", true, "Whether or not to enable optimizations for single plane usage." );
+ gamescope::ConVar<bool> cv_drm_cursor_plane( "drm_cursor_plane", false, "Scan out the cursor with the DRM cursor plane instead of forcing composition while a cursor is visible. Known driver issues on AMDGPU." );
+ gamescope::ConVar<bool> cv_drm_hdr_drop_overlay_placeholder( "drm_hdr_drop_overlay_placeholder", true, "With HDR output and no plane color management, leave the blank Steam overlay placeholder out of the frame, so that a lone HDR10 layer can be scanned out." );
++gamescope::ConVar<bool> cv_drm_hdr_overlay_plane( "drm_hdr_overlay_plane", true, "With HDR output and no plane color management, scan out an HDR10 base layer while other layers are shown, with those layers composited into one image on a second plane, instead of compositing every frame." );
++gamescope::ConVar<bool> cv_drm_hdr_overlay_plane_alpha_match( "drm_hdr_overlay_plane_alpha_match", true, "For drm_hdr_overlay_plane: give the image the alpha with which the display's blend of encoded values matches the composite's linear-light blend over mid-grey content, so that translucent overlays keep their look." );
+ 
+ gamescope::ConVar<bool> cv_drm_debug_disable_shaper_and_3dlut( "drm_debug_disable_shaper_and_3dlut", false, "Shaper + 3DLUT chicken bit. (Force disable/DEFAULT, no logic change)" );
+ gamescope::ConVar<bool> cv_drm_debug_disable_degamma_tf( "drm_debug_disable_degamma_tf", false, "Degamma chicken bit. (Forces DEGAMMA_TF to DEFAULT, does not affect other logic)" );
+@@ -5194,11 +5197,13 @@ namespace gamescope
+ 			bNeedsFullComposite |= pFrameInfo->useSGSRLayer0;
+ 			bNeedsFullComposite |= pFrameInfo->blurLayer0;
+ 			bNeedsFullComposite |= bNeedsCompositeFromFilter;
+-			bNeedsFullComposite |= !cv_drm_cursor_plane && bDrewCursor;
+ 			bNeedsFullComposite |= g_bColorSliderInUse;
+ 			bNeedsFullComposite |= pFrameInfo->bFadingOut;
+ 			bNeedsFullComposite |= !g_reshade_effect.empty();
+ 
++			// Layers that can only be shown composited. The overlay plane below composites them on its own.
++			bool bLayersNeedComposite = !cv_drm_cursor_plane && bDrewCursor;
++
+ 			if ( g_bOutputHDREnabled )
+ 			{
+ 				bNeedsFullComposite |= g_bHDRItmEnable;
+@@ -5208,7 +5213,8 @@ namespace gamescope
+ 					!drm_can_regamma( &g_DRM, AMDGPU_TRANSFER_FUNCTION_PQ_EOTF );
+ 				if ( !SupportsColorManagement() )
+ 				{
+-					bNeedsFullComposite |= ( pFrameInfo->layers.count() > 1 || pFrameInfo->layers.get( 0 ).colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ );
++					bNeedsFullComposite |= pFrameInfo->layers.get( 0 ).colorspace != GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
++					bLayersNeedComposite |= pFrameInfo->layers.count() > 1;
+ 					// Scanout can't apply the LUT-baked backlight dim here.
+ 					bNeedsFullComposite |= g_ColorMgmt.current.flBacklightLutGain != 1.0f;
+ 				}
+@@ -5222,6 +5228,16 @@ namespace gamescope
+ 			bNeedsFullComposite |= !!(g_uCompositeDebug & CompositeDebugFlag::Heatmap);
+ 			bNeedsFullComposite |= g_uOutputRotation != 0; // can't rotate planes at scanout
+ 
++			// HDR output without plane color management: rather than compositing every frame for the layers above
++			// an HDR10 base layer, scan out the base layer and show those layers composited on a second plane.
++			if ( bLayersNeedComposite && !bNeedsFullComposite && !bAsync && g_bOutputHDREnabled &&
++			     !SupportsColorManagement() && pFrameInfo->layers.count() > 1 && cv_drm_hdr_overlay_plane )
++			{
++				if ( std::optional<int> oRet = PresentOverlayPlane( pFrameInfo ) )
++					return *oRet;
++			}
++			bNeedsFullComposite |= bLayersNeedComposite;
++
+ 			bool bDoComposite = true;
+ 			if ( !bNeedsFullComposite && !bWantsPartialComposite )
+ 			{
+@@ -5248,7 +5264,7 @@ namespace gamescope
+ 				if ( pFrameInfo->layers.count() == 2 )
+ 					m_nLastSingleOverlayZPos = pFrameInfo->layers.get( 1 ).zpos;
+ 
+-				return Commit( pFrameInfo );
++				return CommitWithoutOverlayPlane( pFrameInfo );
+ 			}
+ 
+ 			// Composition Path
+@@ -5488,7 +5504,7 @@ namespace gamescope
+ 				}
+ 			}
+ 
+-			return Commit( &compositeFrameInfo );
++			return CommitWithoutOverlayPlane( &compositeFrameInfo );
+ 		}
+ 
+ 		virtual void DirtyState( bool bForce, bool bForceModeset ) override
+@@ -5682,6 +5698,20 @@ namespace gamescope
+ 		bool m_bCRTCLutCompositeFailed = false;
+ 		int m_nLastSingleOverlayZPos = 0;
+ 
++		// drm_hdr_overlay_plane
++		struct OverlayPlaneImage_t
++		{
++			gamescope::OwningRc<CVulkanTexture> pTexture;
++			uint64_t ulSequence = 0; // the composite that last wrote it, 0 if none did
++		};
++		std::array<OverlayPlaneImage_t, 3> m_OverlayPlaneImages;
++		int m_nOverlayPlaneShown = -1; // the image on screen, -1 while the plane is not used
++		int m_nOverlayPlaneNewest = -1; // the image of the newest composite
++		std::vector<uint64_t> m_OverlayPlaneKey; // what the newest composite shows
++		std::array<uint64_t, 3> m_OverlayPlaneBaseKey = {}; // the base layer of the last frame with the plane
++		uint32_t m_uOverlayPlaneBackoff = 0; // frames composited as a whole before the plane is tried again
++		bool m_bOverlayPlaneBroken = false; // no images could be made
++
+ 		uint32_t m_uNextPresentCtx = 0;
+ 		DRMPresentCtx m_PresentCtxs[3];
+ 
+@@ -5690,6 +5720,238 @@ namespace gamescope
+ 			return drm_supports_color_mgmt( &g_DRM ) || drm_supports_color_pipeline( &g_DRM );
+ 		}
+ 
++		int CommitWithoutOverlayPlane( const FrameInfo_t *pFrameInfo )
++		{
++			int ret = Commit( pFrameInfo );
++			// Commit waits for the flip, so no image of the overlay plane is on screen any more.
++			if ( ret == 0 )
++				m_nOverlayPlaneShown = -1;
++			return ret;
++		}
++
++		// The newest overlay plane image whose composite is done, at least as new as the one on screen; -1 if none.
++		int OverlayPlaneNewestDone() const
++		{
++			int nNewest = m_nOverlayPlaneShown;
++			for ( int i = 0; i < (int)m_OverlayPlaneImages.size(); i++ )
++			{
++				const uint64_t ulSequence = m_OverlayPlaneImages[ i ].ulSequence;
++				if ( !ulSequence || !vulkan_sequence_done( ulSequence ) )
++					continue;
++				if ( nNewest < 0 || ulSequence > m_OverlayPlaneImages[ nNewest ].ulSequence )
++					nNewest = i;
++			}
++			return nNewest;
++		}
++
++		// HDR output without plane color management (drm_hdr_overlay_plane): the HDR10 base layer on its own plane,
++		// the layers above it (overlays, notifications, cursor) composited into one image on a second plane, encoded
++		// for the output like the full composite. That image is made again only when those layers change, into an
++		// image that is neither on screen nor about to be. A frame with a new base layer (a new game image) does not
++		// wait for it: the plane keeps the previous image until the new one is done, and a later frame shows it (no
++		// extra flip for it, which would hold back the next game image with adaptive sync). When the plane has just
++		// appeared, or the frame only changes the layers above, the new image is waited for.
++		// Returns nothing when the frame has to be composited as a whole.
++		std::optional<int> PresentOverlayPlane( const FrameInfo_t *pFrameInfo )
++		{
++			if ( m_bOverlayPlaneBroken || !pFrameInfo->applyOutputColorMgmt || pFrameInfo->outputEncodingEOTF != EOTF_PQ )
++				return std::nullopt;
++
++			if ( m_uOverlayPlaneBackoff )
++			{
++				m_uOverlayPlaneBackoff--;
++				return std::nullopt;
++			}
++
++			const uint32_t uWidth = g_nOutputWidth;
++			const uint32_t uHeight = g_nOutputHeight;
++			for ( OverlayPlaneImage_t &image : m_OverlayPlaneImages )
++			{
++				if ( image.pTexture && image.pTexture->width() == uWidth && image.pTexture->height() == uHeight )
++					continue;
++
++				// Made (again, for a new output size) only while none of them is on screen.
++				if ( m_nOverlayPlaneShown >= 0 )
++					return std::nullopt;
++
++				image.pTexture = nullptr;
++				image.ulSequence = 0;
++				m_nOverlayPlaneNewest = -1;
++				m_OverlayPlaneKey.clear();
++
++				for ( uint32_t uFormat : { DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888 } )
++				{
++					image.pTexture = vulkan_create_overlay_plane_image( uWidth, uHeight, uFormat );
++					if ( image.pTexture )
++						break;
++				}
++
++				if ( !image.pTexture )
++				{
++					drm_log.errorf( "drm_hdr_overlay_plane: no %ux%u image for the plane, HDR frames with overlays stay composited", uWidth, uHeight );
++					m_bOverlayPlaneBroken = true;
++					return std::nullopt;
++				}
++			}
++
++			const int nLayers = pFrameInfo->layers.count();
++			const FrameInfo_t::Layer_t &baseLayer = pFrameInfo->layers.get( 0 );
++			const std::array<uint64_t, 3> baseKey = { (uintptr_t)baseLayer.tex.get(), baseLayer.ulCommitID, (uintptr_t)baseLayer.acquirePoint.get() };
++			const bool bNewBase = baseKey != m_OverlayPlaneBaseKey;
++
++			// What the layers above show. A window layer carries its commit; for the others (cursor, subsurfaces) the
++			// texture, its explicit sync point and the layout tell. A Wayland subsurface or popup that shows the same
++			// buffer again cannot be told apart, so with one of those the composite runs every frame.
++			std::vector<uint64_t> key;
++			key.reserve( 8 + 16 * nLayers );
++			auto AddFloat = [ &key ]( float flValue )
++			{
++				uint32_t uBits;
++				memcpy( &uBits, &flValue, sizeof( uBits ) );
++				key.push_back( uBits );
++			};
++			key.push_back( g_ColorMgmt.serial );
++			key.push_back( cv_drm_hdr_overlay_plane_alpha_match ? 1u : 0u );
++			for ( uint32_t i = 0; i < EOTF_Count; i++ )
++			{
++				key.push_back( (uintptr_t)pFrameInfo->shaperLut[ i ].get() );
++				key.push_back( (uintptr_t)pFrameInfo->lut3D[ i ].get() );
++			}
++			bool bAlwaysNew = false;
++			for ( int i = 1; i < nLayers; i++ )
++			{
++				const FrameInfo_t::Layer_t &layer = pFrameInfo->layers.get( i );
++				key.push_back( (uintptr_t)layer.tex.get() );
++				key.push_back( layer.ulCommitID );
++				key.push_back( (uintptr_t)layer.acquirePoint.get() );
++				AddFloat( layer.offset.x );
++				AddFloat( layer.offset.y );
++				AddFloat( layer.scale.x );
++				AddFloat( layer.scale.y );
++				AddFloat( layer.opacity );
++				key.push_back( (uint64_t)layer.zpos );
++				key.push_back( (uint64_t)layer.colorspace );
++				key.push_back( (uint64_t)layer.eAlphaBlendingMode );
++				key.push_back( (uint64_t)layer.filter );
++				key.push_back( ( layer.blackBorder ? 1u : 0u ) | ( layer.applyColorMgmt ? 2u : 0u ) );
++				key.push_back( (uintptr_t)layer.ctm.get() );
++				if ( !layer.ulCommitID && layer.zpos == (int)g_zposSubsurface )
++					bAlwaysNew = true;
++			}
++
++			if ( bAlwaysNew || key != m_OverlayPlaneKey )
++			{
++				// Not the image on screen, nor the newest done one that may go there next, nor one still being
++				// written; of the others the oldest. With none free (the GPU is behind) the next frame tries again.
++				const int nNext = OverlayPlaneNewestDone();
++				int nTarget = -1;
++				for ( int i = 0; i < (int)m_OverlayPlaneImages.size(); i++ )
++				{
++					const uint64_t ulSequence = m_OverlayPlaneImages[ i ].ulSequence;
++					if ( i == m_nOverlayPlaneShown || i == nNext || ( ulSequence && !vulkan_sequence_done( ulSequence ) ) )
++						continue;
++					if ( nTarget < 0 || ulSequence < m_OverlayPlaneImages[ nTarget ].ulSequence )
++						nTarget = i;
++				}
++
++				if ( nTarget >= 0 )
++				{
++					FrameInfo_t overlayFrameInfo = *pFrameInfo;
++					for ( int i = 1; i < nLayers; i++ )
++						overlayFrameInfo.layers.get( i - 1 ) = overlayFrameInfo.layers.get( i );
++					overlayFrameInfo.layers.pop();
++					overlayFrameInfo.useFSRLayer0 = false;
++					overlayFrameInfo.useNISLayer0 = false;
++					overlayFrameInfo.useSGSRLayer0 = false;
++					overlayFrameInfo.blurLayer0 = BLUR_MODE_OFF;
++
++					std::optional<uint64_t> oSequence = vulkan_composite_overlay_plane( &overlayFrameInfo,
++						m_OverlayPlaneImages[ nTarget ].pTexture.get(), cv_drm_hdr_overlay_plane_alpha_match );
++					if ( !oSequence )
++					{
++						drm_log.errorf( "drm_hdr_overlay_plane: composite failed" );
++						return std::nullopt;
++					}
++
++					m_OverlayPlaneImages[ nTarget ].ulSequence = *oSequence;
++					m_nOverlayPlaneNewest = nTarget;
++					m_OverlayPlaneKey = std::move( key );
++				}
++			}
++
++			if ( m_nOverlayPlaneNewest < 0 )
++				return std::nullopt;
++
++			int nShow = -1;
++			bool bWaited = false;
++			if ( m_nOverlayPlaneShown < 0 || !bNewBase )
++			{
++				nShow = m_nOverlayPlaneNewest;
++				const uint64_t ulSequence = m_OverlayPlaneImages[ nShow ].ulSequence;
++				if ( !vulkan_sequence_done( ulSequence ) )
++				{
++					vulkan_wait( ulSequence, true );
++					bWaited = true;
++				}
++			}
++			else
++			{
++				nShow = OverlayPlaneNewestDone();
++			}
++
++			FrameInfo_t planesFrameInfo = {};
++			planesFrameInfo.allowVRR = pFrameInfo->allowVRR;
++			planesFrameInfo.outputEncodingEOTF = pFrameInfo->outputEncodingEOTF;
++			planesFrameInfo.applyOutputColorMgmt = pFrameInfo->applyOutputColorMgmt;
++
++			FrameInfo_t::Layer_t *pBaseLayer = planesFrameInfo.layers.push();
++			*pBaseLayer = baseLayer;
++
++			FrameInfo_t::Layer_t *pOverlayLayer = planesFrameInfo.layers.push();
++			pOverlayLayer->tex = m_OverlayPlaneImages[ nShow ].pTexture.get();
++			pOverlayLayer->zpos = g_zposOverlay;
++			pOverlayLayer->filter = GamescopeUpscaleFilter::NEAREST;
++			pOverlayLayer->eAlphaBlendingMode = ALPHA_BLENDING_MODE_PREMULTIPLIED;
++			pOverlayLayer->colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_HDR10_PQ;
++
++			std::shared_ptr<gamescope::BackendBlob> pPendingModeId = g_DRM.pending.mode_id;
++			int ret = drm_prepare( &g_DRM, false, &planesFrameInfo );
++			if ( ret == -EACCES )
++				return 0;
++			if ( ret != 0 )
++			{
++				if ( g_DRM.needs_modeset )
++					g_DRM.pending.mode_id = pPendingModeId;
++
++				// The planes do not take this frame: composited as a whole for a while, then tried again.
++				static bool s_bLogged = false;
++				if ( !std::exchange( s_bLogged, true ) )
++					drm_log.infof( "drm_hdr_overlay_plane: the planes do not take this frame (%s), composited", strerror( -ret ) );
++				m_uOverlayPlaneBackoff = 120;
++				return std::nullopt;
++			}
++
++			GetVBlankTimer().UpdateWasCompositing( bWaited );
++			m_bWasCompositing = false;
++			m_bWasPartialCompositing = false;
++
++			ret = Commit( &planesFrameInfo );
++			if ( ret == 0 )
++			{
++				static bool s_bLogged = false;
++				if ( !std::exchange( s_bLogged, true ) )
++				{
++					const uint32_t uFormat = m_OverlayPlaneImages[ nShow ].pTexture->drmFormat();
++					drm_log.infof( "drm_hdr_overlay_plane: HDR10 base layer scanned out, %d layer(s) above it on a second plane (%ux%u %.4s)",
++						nLayers - 1, uWidth, uHeight, (const char *)&uFormat );
++				}
++
++				m_nOverlayPlaneShown = nShow;
++				m_OverlayPlaneBaseKey = baseKey;
++			}
++			return ret;
++		}
++
+ 		int Commit( const FrameInfo_t *pFrameInfo )
+ 		{
+ 			drm_t *drm = &g_DRM;
+diff --git a/src/rendervulkan.cpp b/src/rendervulkan.cpp
+index c6ba0eb6..a55e6e41 100644
+--- a/src/rendervulkan.cpp
++++ b/src/rendervulkan.cpp
+@@ -4782,6 +4782,38 @@ void vulkan_wait( uint64_t ulSeqNo, bool bReset )
+ 	return g_device.wait( ulSeqNo, bReset );
+ }
+ 
++bool vulkan_sequence_done( uint64_t ulSeqNo )
++{
++	return g_device.completedSeqNo() >= ulSeqNo;
++}
++
++gamescope::OwningRc<CVulkanTexture> vulkan_create_overlay_plane_image( uint32_t uWidth, uint32_t uHeight, uint32_t uDRMFormat )
++{
++	// BInit asserts when no scanout modifier of the format can be written by a shader.
++	if ( GetBackend()->GetSupportedModifiers( uDRMFormat ).empty() ||
++	     !vulkan_format_supports_features( DRMFormatToVulkan( uDRMFormat, false ), VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT ) )
++		return nullptr;
++
++	CVulkanTexture::createFlags flags;
++	flags.bFlippable = true;
++	flags.bStorage = true;
++
++	gamescope::OwningRc<CVulkanTexture> pImage = new CVulkanTexture();
++	if ( !pImage->BInit( uWidth, uHeight, 1u, uDRMFormat, flags ) )
++		return nullptr;
++
++	return pImage;
++}
++
++std::optional<uint64_t> vulkan_composite_overlay_plane( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pTarget, bool bAlphaMatch )
++{
++	const uint32_t uCompositeDebug = g_uCompositeDebug;
++	g_uCompositeDebug |= CompositeDebugFlag::PlaneEncodedAlpha | ( bAlphaMatch ? CompositeDebugFlag::PlaneAlphaMatch : 0u );
++	std::optional<uint64_t> oSequence = vulkan_composite( frameInfo, nullptr, false, pTarget, false );
++	g_uCompositeDebug = uCompositeDebug;
++	return oSequence;
++}
++
+ bool vulkan_has_drm_props()
+ {
+ 	for (const auto& ext : g_device.supportedExtensions()) {
+diff --git a/src/rendervulkan.hpp b/src/rendervulkan.hpp
+index 538af877..336dda91 100644
+--- a/src/rendervulkan.hpp
++++ b/src/rendervulkan.hpp
+@@ -338,6 +338,10 @@ struct FrameInfo_t
+ 
+ 		std::shared_ptr<gamescope::CAcquireTimelinePoint> acquirePoint;
+ 
++		// The window commit shown, 0 if not from one. A client can show a buffer again, so the
++		// texture alone does not tell new contents.
++		uint64_t ulCommitID = 0;
++
+ 		GamescopeAppTextureColorspace colorspace = GAMESCOPE_APP_TEXTURE_COLORSPACE_SRGB;
+ 
+ 		bool isYcbcr() const
+@@ -465,6 +469,9 @@ namespace CompositeDebugFlag
+ 	static constexpr uint32_t Heatmap_Hard = 1u << 4;
+ 	static constexpr uint32_t Markers_Partial = 1u << 5;
+ 	static constexpr uint32_t Tonemap_Reinhard = 1u << 7;
++	// Not for debugging: set by vulkan_composite_overlay_plane() only (see shaders/descriptor_set.h).
++	static constexpr uint32_t PlaneEncodedAlpha = 1u << 8;
++	static constexpr uint32_t PlaneAlphaMatch = 1u << 9;
+ };
+ 
+ VkInstance vulkan_get_instance(void);
+@@ -478,6 +485,11 @@ gamescope::OwningRc<CVulkanTexture> vulkan_create_texture_from_wlr_buffer( struc
+ 
+ std::optional<uint64_t> vulkan_composite( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pScreenshotTexture, bool partial, gamescope::Rc<CVulkanTexture> pOutputOverride = nullptr, bool increment = true, std::unique_ptr<CVulkanCmdBuffer> pInCommandBuffer = nullptr );
+ void vulkan_wait( uint64_t ulSeqNo, bool bReset );
++bool vulkan_sequence_done( uint64_t ulSeqNo );
++// An image for a display plane over the base layer (storage, scanout), and the composite of frameInfo's layers into
++// it, encoded for a plane that blends on encoded values.
++gamescope::OwningRc<CVulkanTexture> vulkan_create_overlay_plane_image( uint32_t uWidth, uint32_t uHeight, uint32_t uDRMFormat );
++std::optional<uint64_t> vulkan_composite_overlay_plane( struct FrameInfo_t *frameInfo, gamescope::Rc<CVulkanTexture> pTarget, bool bAlphaMatch );
+ gamescope::Rc<CVulkanTexture> vulkan_get_last_output_image( bool partial, bool defer, bool b8bpc = false );
+ bool vulkan_ensure_8bpc_output_images();
+ gamescope::Rc<CVulkanTexture> vulkan_acquire_screenshot_texture(uint32_t width, uint32_t height, bool exportable, uint32_t drmFormat, EStreamColorspace colorspace = k_EStreamColorspace_Unknown);
+diff --git a/src/shaders/cs_composite_blit.comp b/src/shaders/cs_composite_blit.comp
+index 4d974dcb..a4bf49c1 100644
+--- a/src/shaders/cs_composite_blit.comp
++++ b/src/shaders/cs_composite_blit.comp
+@@ -19,6 +19,29 @@ vec4 sampleLayer(uint layerIdx, vec2 uv) {
+     return sampleLayer(s_samplers[layerIdx], layerIdx, uv, true);
+ }
+ 
++// The layers above the base layer, composited for a display plane that is blended with the base plane on encoded
++// values (no plane colour management): the encoded colour, premultiplied by alpha in that encoding.
++vec4 encodeForPlaneBlend(vec4 value) {
++    float a = clamp(value.a, 0.0f, 1.0f);
++    if (a <= 0.0f)
++        return vec4(0.0f);
++
++    vec3 color = value.rgb / a;
++    vec3 encoded = encodeOutputColor(color);
++    if (checkDebugFlag(compositedebug_PlaneAlphaMatch) && a < 1.0f) {
++        // Blending encoded values makes a dark translucent background much darker than the linear-light blend of
++        // the composite, and light edges over dark content thinner. Pick the alpha that gives the composite's
++        // result over a grey backdrop of 50 nits: exact there, close over most game content.
++        const float backdrop = 50.0f / 80.0f;
++        float y = dot(color, vec3(0.2627f, 0.6780f, 0.0593f));
++        float eb = encodeOutputColor(vec3(backdrop)).x;
++        float d = encodeOutputColor(vec3(y)).x - eb;
++        if (abs(d) > 1.0f / 1024.0f)
++            a = clamp((encodeOutputColor(vec3(a * y + (1.0f - a) * backdrop)).x - eb) / d, 0.0f, 1.0f);
++    }
++    return vec4(encoded * a, a);
++}
++
+ void main() {
+     uvec2 coord = uvec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y);
+     uvec2 outSize = outputLogicalSize(u_rotation);
+@@ -33,7 +56,10 @@ void main() {
+         outputValue = vec4(1.0f, 0.0f, 0.0f, 0.0f);
+ 
+     if (c_layerCount > 0) {
+-        outputValue = sampleLayer(0, uv) * u_opacity[0];
++        if (checkDebugFlag(compositedebug_PlaneEncodedAlpha))
++            outputValue = BlendLayer( 0, outputValue, sampleLayer(0, uv), u_opacity[0] );
++        else
++            outputValue = sampleLayer(0, uv) * u_opacity[0];
+     }
+ 
+     for (int i = 1; i < c_layerCount; i++) {
+@@ -41,7 +67,10 @@ void main() {
+         outputValue = BlendLayer( i, outputValue, layerColor, u_opacity[i] );
+     }
+ 
+-    outputValue.rgb = encodeOutputColor(outputValue.rgb);
++    if (checkDebugFlag(compositedebug_PlaneEncodedAlpha))
++        outputValue = encodeForPlaneBlend(outputValue);
++    else
++        outputValue.rgb = encodeOutputColor(outputValue.rgb);
+     imageStore(dst, rotateOutputCoord(coord, u_rotation), outputValue);
+ 
+     // Indicator to quickly tell if we're in the compositing path or not.
+diff --git a/src/shaders/descriptor_set.h b/src/shaders/descriptor_set.h
+index 77aacdf9..f2482fb0 100644
+--- a/src/shaders/descriptor_set.h
++++ b/src/shaders/descriptor_set.h
+@@ -35,6 +35,9 @@ const uint compositedebug_Heatmap_MSWCG = 1u << 3; // If compositedebug_Heatmap
+ const uint compositedebug_Heatmap_Hard = 1u << 4; // If compositedebug_Heatmap is set, use a heatmap with specialized hard flagging
+ const uint compositedebug_Markers_Partial = 1u << 5; // If compositedebug_Heatmap is set, use a heatmap with specialized hard flagging
+ //const uint compositedebug_Tonemap_Reinhard = 1u << 7; // Use Reinhard tonemapping instead of Uncharted.
++// Not for debugging: the layers above the base layer, composited for a display plane that blends encoded values.
++const uint compositedebug_PlaneEncodedAlpha = 1u << 8; // store the encoded colour premultiplied by alpha
++const uint compositedebug_PlaneAlphaMatch = 1u << 9; // with an alpha that matches the linear-light blend over a reference
+ 
+ bool checkDebugFlag(uint flag) {
+     return (c_compositing_debug & flag) != 0;
+diff --git a/src/steamcompmgr.cpp b/src/steamcompmgr.cpp
+index 95694f2d..eff675ea 100644
+--- a/src/steamcompmgr.cpp
++++ b/src/steamcompmgr.cpp
+@@ -2591,6 +2591,7 @@ paint_cached_base_layer(const gamescope::Rc<commit_t>& commit, const BaseLayerIn
+ 
+ 	layer->eAlphaBlendingMode = base.eAlphaBlendingMode;
+ 	layer->blackBorder = true;
++	layer->ulCommitID = commit->commitID;
+ }
+ 
+ namespace PaintWindowFlag
+@@ -2925,6 +2926,7 @@ paint_window_commit( const gamescope::Rc<commit_t> &lastCommit, steamcompmgr_win
+ 	}
+ 
+ 	layer->eAlphaBlendingMode = ( flags & PaintWindowFlag::CoverageMode ) ? ALPHA_BLENDING_MODE_COVERAGE : ALPHA_BLENDING_MODE_PREMULTIPLIED;
++	layer->ulCommitID = lastCommit->commitID;
+ 
+ 	return layer;
+ }
+-- 
+2.56.0
+
